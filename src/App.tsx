@@ -342,26 +342,86 @@ function App() {
     event.preventDefault(); const amount = Number(budgetDraft);
     if (!Number.isFinite(amount) || amount <= 0) { setNotice(t(locale, 'positiveAmount')); return; }
     const now = new Date();
-    if (!demoMode && supabase && session?.user?.id && family.id) {
-      const { error } = await supabase.from('budgets').upsert({ user_id: session.user.id, family_id: family.id, monthly_limit: amount, month: now.getMonth() + 1, year: now.getFullYear() }, { onConflict: 'family_id,month,year' });
-      if (error) { setNotice(`Could not save budget: ${error.message}`); return; }
-    }
-    setBudgetAmount(amount); setNotice(tr('budgetUpdated'));
-  };
-
-  const changeLocale = async (nextLocale: Locale) => {
-    setLocale(nextLocale);
-    setFamily((prev) => ({ ...prev, locale: nextLocale }));
-    if (!demoMode && supabase && family.id) {
-      const { error } = await supabase.from('families').update({ locale: nextLocale }).eq('id', family.id);
-      if (error) setNotice(`Language changed locally, but family settings could not sync: ${error.message}`);
-    }
-  };
+    
   const changeCurrency = async (nextCurrency: CurrencyCode) => {
     if (nextCurrency === currency) return;
+
     try {
       const currentRates = rates ?? await ensureRates();
-      const convertedBudget = convertCurrency(budgetAmount, currency, nextCurrency, currentRates);
+
+      const convertedBudget = convertCurrency(
+        budgetAmount,
+        currency,
+        nextCurrency,
+        currentRates
+      );
+
+      if (convertedBudget === null) {
+        throw new Error('The exchange-rate service does not support this currency right now.');
+      }
+
+      const convertedGoals = goals.map((goal) => ({
+        ...goal,
+        target_amount:
+          convertCurrency(goal.target_amount, currency, nextCurrency, currentRates) ?? goal.target_amount,
+        saved_amount:
+          convertCurrency(goal.saved_amount, currency, nextCurrency, currentRates) ?? goal.saved_amount,
+      }));
+
+      // Only sync when a real Supabase family UUID exists.
+      if (
+        !demoMode &&
+        supabase &&
+        session?.user?.id &&
+        family.id &&
+        family.id !== 'local-family'
+      ) {
+        const now = new Date();
+
+        const budgetUpdate = await supabase.from('budgets').upsert(
+          {
+            user_id: session.user.id,
+            family_id: family.id,
+            monthly_limit: convertedBudget,
+            month: now.getMonth() + 1,
+            year: now.getFullYear(),
+          },
+          { onConflict: 'family_id,month,year' }
+        );
+
+        if (budgetUpdate.error) throw budgetUpdate.error;
+
+        for (const goal of convertedGoals) {
+          const result = await supabase
+            .from('savings_goals')
+            .update({
+              target_amount: goal.target_amount,
+              saved_amount: goal.saved_amount,
+            })
+            .eq('id', goal.id);
+
+          if (result.error) throw result.error;
+        }
+
+        const familyUpdate = await supabase
+          .from('families')
+          .update({ base_currency: nextCurrency })
+          .eq('id', family.id);
+
+        if (familyUpdate.error) throw familyUpdate.error;
+      }
+
+      setBudgetAmount(convertedBudget);
+      setBudgetDraft(convertedBudget.toFixed(2));
+      setGoals(convertedGoals);
+      setCurrency(nextCurrency);
+      setFamily((prev) => ({ ...prev, base_currency: nextCurrency }));
+      setNotice(`${tr('currencyUpdated')} ${nextCurrency}.`);
+    } catch (error) {
+      setNotice(`Currency could not be changed: ${(error as Error).message}`);
+    }
+  };
+
       if (convertedBudget === null) throw new Error('The exchange-rate service does not support this currency right now.');
       const convertedGoals = goals.map((goal) => ({ ...goal, target_amount: convertCurrency(goal.target_amount, currency, nextCurrency, currentRates) ?? goal.target_amount, saved_amount: convertCurrency(goal.saved_amount, currency, nextCurrency, currentRates) ?? goal.saved_amount }));
       if (!demoMode && supabase && family.id) {
